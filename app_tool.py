@@ -1,5 +1,6 @@
 from agentic_chatbot_tool_backend import chatbot,get_all_threads
-from langchain_core.messages import HumanMessage,BaseMessage,AIMessage
+from agent_tools import index_pdf,has_document
+from langchain_core.messages import HumanMessage,AIMessage,AIMessageChunk
 import uuid
 import streamlit as st
 
@@ -77,6 +78,8 @@ for thread_id in st.session_state['chat_threads'][::-1]:
                 role="user"
             
             elif isinstance(message,AIMessage):
+                if not message.content:
+                    continue  # tool-call turn, nothing to show
                 role="assistant"
             
             else:
@@ -91,9 +94,28 @@ for thread_id in st.session_state['chat_threads'][::-1]:
         
         st.rerun()
 
+# PDF upload: the document is attached to the current thread
+st.sidebar.divider()
+uploaded = st.sidebar.file_uploader(
+    "Chat with a PDF", type="pdf", key=f"pdf_{st.session_state['thread_id']}"
+)
+if uploaded is not None:
+    key = f"{st.session_state['thread_id']}:{uploaded.name}:{uploaded.size}"
+    if st.session_state.get('indexed_key') != key:
+        with st.sidebar.status("Reading PDF..."):
+            try:
+                n = index_pdf(uploaded.getvalue(), uploaded.name, st.session_state['thread_id'])
+                st.session_state['indexed_key'] = key
+                st.sidebar.success(f"Indexed {n} chunks. Ask about it.")
+            except ValueError as e:
+                st.sidebar.error(str(e))
+doc_name = has_document(st.session_state['thread_id'])
+if doc_name:
+    st.sidebar.caption(f"Document in this chat: {doc_name}")
+
 for message in st.session_state['message_history']:
     with st.chat_message(message['role']):
-        st.text(message['content'])
+        st.markdown(message['content'])
 
 
 
@@ -102,7 +124,7 @@ user_input = st.chat_input("Type Here")
 if user_input:
     st.session_state['message_history'].append({'role':'user','content':user_input})
     with st.chat_message('user'):
-        st.text(user_input)
+        st.markdown(user_input)
         
     config = {
             "configurable":{
@@ -115,20 +137,23 @@ if user_input:
         }
 
     with st.chat_message("assistant"):
+        tool_box = st.container()
 
-        ai_message = st.write_stream(
-            message_chunk.content
-            for message_chunk, metadata in chatbot.stream(
-                {
-                    "messages": [
-                        HumanMessage(content=user_input)
-                    ]
-                },
+        def stream_reply():
+            for chunk, metadata in chatbot.stream(
+                {"messages": [HumanMessage(content=user_input)]},
                 config=config,
                 stream_mode="messages"
-            )
-            if isinstance(message_chunk, AIMessage)
-        )
+            ):
+                if not isinstance(chunk, AIMessageChunk):
+                    continue  # skip tool results
+                for call in chunk.tool_call_chunks:
+                    if call.get("name"):  # the name arrives once per call
+                        tool_box.caption(f"Using tool: `{call['name']}`")
+                if chunk.content:
+                    yield chunk.content
+
+        ai_message = st.write_stream(stream_reply())
 
     st.session_state['message_history'].append({
         'role': 'assistant',
