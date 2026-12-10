@@ -104,16 +104,30 @@ if user_input:
     with st.chat_message('user'):
         st.text(user_input)
         
-    config = {'configurable':{'thread_id':st.session_state['thread_id']}}
+    config = {
+            "configurable":{
+                "thread_id":st.session_state['thread_id']
+            },
+            "metadata":{
+                "thread_id":st.session_state['thread_id']
+            },
+        "run_name":"chat_trace"
+        }
 
-    with st.chat_message('assistant'):
+    with st.chat_message("assistant"):
+
         ai_message = st.write_stream(
             message_chunk.content
             for message_chunk, metadata in chatbot.stream(
-                {'messages': [HumanMessage(content=user_input)]},
+                {
+                    "messages": [
+                        HumanMessage(content=user_input)
+                    ]
+                },
                 config=config,
-                stream_mode='messages'
+                stream_mode="messages"
             )
+            if isinstance(message_chunk, AIMessage)
         )
 
     st.session_state['message_history'].append({

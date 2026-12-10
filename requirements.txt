@@ -4,3 +4,13 @@ python-dotenv
 pydantic
 streamlit
 langgraph-checkpoint-sqlite
+langchain-tavily
+tavily-python
+rich
+langchain-google-genai
+langchain-community
+faiss-cpu
+pypdf
+langchain-text-splitters
+sentence-transformers
+langchain-huggingface
