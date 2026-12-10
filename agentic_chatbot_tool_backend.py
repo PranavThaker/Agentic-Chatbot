@@ -1,6 +1,6 @@
 from langgraph.graph import StateGraph,START,END
 from typing import TypedDict,Annotated
-from langchain_core.messages import AIMessage,HumanMessage,BaseMessage
+from langchain_core.messages import AIMessage,HumanMessage,BaseMessage,SystemMessage
 from langchain_groq import ChatGroq
 from dotenv import load_dotenv
 from langgraph.checkpoint.sqlite import SqliteSaver
@@ -9,11 +9,19 @@ from langgraph.prebuilt import ToolNode,tools_condition
 from langchain_tavily import TavilySearch
 from langchain_core.tools import tool
 
-import requests 
-import math
+import requests
 import os
-import rich
 import sqlite3
+
+from agent_tools import (
+    calculator,
+    get_current_datetime,
+    get_stock_price,
+    save_memory,
+    forget_memory,
+    search_documents,
+    memory_prompt,
+)
 
 load_dotenv()
 
@@ -29,42 +37,6 @@ search_tool = TavilySearch(
     topic='general',
     search_depth='advanced'
 )
-
-# Calculator Tool
-@tool
-def calculator(expression:str)->str:
-    """
-    Useful for simple math calculations.
-    Input should be a valid math expression.
-    Example : 2 + 2, math.sqrt(16), 10*5
-    """
-    
-    try:
-        allowed={
-            "math":math,
-            "abs":abs,
-            "round":round,
-            "min":min,
-            "max":max,
-            "sum":sum
-        }
-        result = eval(expression,{"__builtins__":{}},allowed)
-        return str(result)
-    
-    except Exception as e:
-        return f"Calculation error : {str(e)}"
-    
-# Stock Price Tool
-@tool
-def get_stock_price(symbol:str)->dict:
-    """
-    Fetch latest stock price for a given symbol
-    using Alpha Vantage with API key in the URL
-    """
-    ALPHA_VANTAGE_API_KEY = os.getenv('ALPHA_VANTAGE_API_KEY')
-    url = f"https://www.alphavantage.co/query?function=GLOBAL_QUOTE&symbol={symbol}&api_key={ALPHA_VANTAGE_API_KEY}"
-    r = requests.get(url)
-    return r.json()
 
 # Weather Tool
 @tool
@@ -160,7 +132,16 @@ def get_current_weather(location: str) -> str:
         return f"An unexpected error occurred: {e}"
 
 # Binding Tools
-tools = [get_current_weather,search_tool,get_stock_price,calculator]
+tools = [
+    get_current_weather,
+    search_tool,
+    get_stock_price,
+    calculator,
+    get_current_datetime,
+    save_memory,
+    forget_memory,
+    search_documents,
+]
 llm_with_tool = llm.bind_tools(tools)
 
 # State 
@@ -170,7 +151,9 @@ class ChatState(TypedDict):
 # Node 1
 def chat_node(state:ChatState):
     """LLM node that may answer or request a tool call"""
-    messages = state['messages']
+    # The system message is rebuilt every turn (so new memories show up) and
+    # is not stored in the checkpoint.
+    messages = [SystemMessage(content=memory_prompt())] + state['messages']
     response = llm_with_tool.invoke(messages)
     return {'messages':[response]}
 
