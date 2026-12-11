@@ -7,7 +7,7 @@ Everything here is self-contained: no other project is needed to run it.
   get_current_datetime  current date/time in any IANA timezone
   get_stock_price       Alpha Vantage quote, with timeout and error handling
   save_memory           store a durable fact about the user (long-term memory)
-  forget_memory         delete a stored fact by id
+  forget_memory         delete a stored fact by id (each user only sees their own)
   search_documents      semantic search over the PDF uploaded in this thread
 
 Helpers used by the app/backend (not exposed to the model):
@@ -19,7 +19,6 @@ import io
 import math
 import operator
 import os
-import sqlite3
 from datetime import datetime
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -27,7 +26,8 @@ import requests
 from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import tool
 
-DB_PATH = "chatbot.db"
+from db import pool
+
 
 
 # --------------------------------------------------------------------------
@@ -150,37 +150,32 @@ def get_stock_price(symbol: str) -> str:
 
 
 # --------------------------------------------------------------------------
-# 4. Long-term memory (survives across threads and app restarts)
-#    Stored in a plain SQLite table next to the checkpoints.
+# 4. Long-term memory (survives across threads and restarts)
+#    Stored in PostgreSQL, one list per client_id (the browser's random ID),
+#    so people never see each other's memories.
 # --------------------------------------------------------------------------
 
-def _memory_conn():
-    conn = sqlite3.connect(DB_PATH)
-    conn.execute(
-        """CREATE TABLE IF NOT EXISTS memories (
-               id INTEGER PRIMARY KEY AUTOINCREMENT,
-               fact TEXT NOT NULL,
-               created_at TEXT DEFAULT CURRENT_TIMESTAMP
-           )"""
-    )
-    return conn
+MAX_MEMORIES = 100      # per client, so an anonymous user cannot fill the database
+MAX_FACT_LENGTH = 300
 
 
-def list_memories(limit: int = 50) -> list[tuple[int, str]]:
-    conn = _memory_conn()
-    try:
+def _client_id(config: RunnableConfig | None) -> str | None:
+    return (config or {}).get("configurable", {}).get("client_id")
+
+
+def list_memories(client_id: str, limit: int = 50) -> list[tuple[int, str]]:
+    with pool.connection() as conn:
         rows = conn.execute(
-            "SELECT id, fact FROM memories ORDER BY id DESC LIMIT ?", (limit,)
+            "SELECT id, fact FROM memories WHERE client_id = %s ORDER BY id DESC LIMIT %s",
+            (client_id, limit),
         ).fetchall()
-    finally:
-        conn.close()
-    return rows
+    return [(r["id"], r["fact"]) for r in rows]
 
 
-def memory_prompt() -> str:
+def memory_prompt(client_id: str | None) -> str:
     """Text for the system message: tells the model what it already knows
-    about the user and how to use the memory tools."""
-    rows = list_memories()
+    about this user and how to use the memory tools."""
+    rows = list_memories(client_id) if client_id else []
     known = "\n".join(f"- [id {i}] {fact}" for i, fact in rows) or "- (nothing saved yet)"
     return (
         "You are a helpful assistant with tools.\n"
@@ -192,40 +187,57 @@ def memory_prompt() -> str:
     )
 
 
+def delete_memory(client_id: str, memory_id: int) -> bool:
+    """Delete one of this client's memories. True if it existed."""
+    with pool.connection() as conn:
+        cur = conn.execute(
+            "DELETE FROM memories WHERE id = %s AND client_id = %s",
+            (memory_id, client_id),
+        )
+    return cur.rowcount > 0
+
+
 @tool
-def save_memory(fact: str) -> str:
+def save_memory(fact: str, config: RunnableConfig) -> str:
     """
     Save a durable fact or preference about the user so it is remembered in
     future conversations. Write it as a short standalone sentence,
     e.g. "The user lives in Ahmedabad" or "The user prefers concise answers".
     """
+    client_id = _client_id(config)
     fact = fact.strip()
+    if not client_id:
+        return "Memory is unavailable in this context."
     if not fact:
         return "Nothing to save."
-    conn = _memory_conn()
-    try:
-        exists = conn.execute(
-            "SELECT 1 FROM memories WHERE lower(fact) = lower(?)", (fact,)
-        ).fetchone()
-        if exists:
+    if len(fact) > MAX_FACT_LENGTH:
+        return f"That is too long to save (limit {MAX_FACT_LENGTH} characters). Shorten it."
+    with pool.connection() as conn:
+        if conn.execute(
+            "SELECT 1 FROM memories WHERE client_id = %s AND lower(fact) = lower(%s)",
+            (client_id, fact),
+        ).fetchone():
             return "Already saved."
-        conn.execute("INSERT INTO memories (fact) VALUES (?)", (fact,))
-        conn.commit()
-    finally:
-        conn.close()
+        count = conn.execute(
+            "SELECT count(*) AS n FROM memories WHERE client_id = %s", (client_id,)
+        ).fetchone()["n"]
+        if count >= MAX_MEMORIES:
+            return "Memory is full. Ask the user which saved facts to forget first."
+        conn.execute(
+            "INSERT INTO memories (client_id, fact) VALUES (%s, %s)", (client_id, fact)
+        )
     return f"Saved: {fact}"
 
 
 @tool
-def forget_memory(memory_id: int) -> str:
+def forget_memory(memory_id: int, config: RunnableConfig) -> str:
     """Delete a saved memory by its id (ids are listed in your instructions)."""
-    conn = _memory_conn()
-    try:
-        cur = conn.execute("DELETE FROM memories WHERE id = ?", (memory_id,))
-        conn.commit()
-    finally:
-        conn.close()
-    return "Forgotten." if cur.rowcount else f"No memory with id {memory_id}."
+    client_id = _client_id(config)
+    if not client_id:
+        return "Memory is unavailable in this context."
+    if delete_memory(client_id, memory_id):
+        return "Forgotten."
+    return f"No memory with id {memory_id}."
 
 
 # --------------------------------------------------------------------------
@@ -279,6 +291,11 @@ def index_pdf(file_bytes: bytes, file_name: str, thread_id: str) -> int:
 
 def has_document(thread_id: str) -> str | None:
     return _DOC_NAMES.get(thread_id)
+
+
+def delete_document(thread_id: str) -> None:
+    _STORES.pop(thread_id, None)
+    _DOC_NAMES.pop(thread_id, None)
 
 
 @tool

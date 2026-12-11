@@ -2,8 +2,12 @@ langgraph
 langchain-groq
 python-dotenv
 pydantic
-streamlit
-langgraph-checkpoint-sqlite
+fastapi
+uvicorn
+python-multipart
+langgraph-checkpoint-postgres
+psycopg[binary]
+psycopg-pool
 langchain-tavily
 tavily-python
 rich
