@@ -52,6 +52,24 @@ _SCHEMA = [
            created_at TIMESTAMPTZ NOT NULL DEFAULT now()
        )""",
     "CREATE INDEX IF NOT EXISTS memories_client_idx ON memories (client_id, id DESC)",
+    # PDF search: one row per attached PDF, and its text chunks with their
+    # embeddings (pgvector). 384 is the size of the all-MiniLM-L6-v2 embedding.
+    # Deleting the document row removes its chunks too.
+    "CREATE EXTENSION IF NOT EXISTS vector",
+    """CREATE TABLE IF NOT EXISTS documents (
+           thread_id  TEXT PRIMARY KEY,
+           name       TEXT NOT NULL,
+           chunks     INTEGER NOT NULL,
+           created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+       )""",
+    """CREATE TABLE IF NOT EXISTS document_chunks (
+           id        BIGSERIAL PRIMARY KEY,
+           thread_id TEXT NOT NULL REFERENCES documents (thread_id) ON DELETE CASCADE,
+           page      INTEGER NOT NULL,
+           content   TEXT NOT NULL,
+           embedding vector(384) NOT NULL
+       )""",
+    "CREATE INDEX IF NOT EXISTS document_chunks_thread_idx ON document_chunks (thread_id)",
 ]
 
 

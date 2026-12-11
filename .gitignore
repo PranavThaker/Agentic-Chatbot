@@ -171,7 +171,6 @@ poetry.toml
 pyrightconfig.json
 .vscode
 
-chatbot.db*
 
 ### Frontend ###
 node_modules/

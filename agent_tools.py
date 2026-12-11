@@ -6,6 +6,7 @@ Everything here is self-contained: no other project is needed to run it.
   calculator            safe math evaluator (replaces eval)
   get_current_datetime  current date/time in any IANA timezone
   get_stock_price       Alpha Vantage quote, with timeout and error handling
+  get_current_weather   OpenWeather current conditions for a city
   save_memory           store a durable fact about the user (long-term memory)
   forget_memory         delete a stored fact by id (each user only sees their own)
   search_documents      semantic search over the PDF uploaded in this thread
@@ -150,6 +151,103 @@ def get_stock_price(symbol: str) -> str:
 
 
 # --------------------------------------------------------------------------
+# 3b. Weather (OpenWeather: city name -> coordinates -> current conditions)
+# --------------------------------------------------------------------------
+
+@tool
+def get_current_weather(location: str) -> str:
+    """
+    Get the current real-time weather for a given city or location.
+
+    Args:
+        location: City or location name, for example:
+                  "London", "Mumbai", "Delhi", "New York"
+
+    Returns:
+        A formatted current weather report
+    """
+
+    OPENWEATHER_API_KEY = os.getenv("OPENWEATHER_API_KEY")
+
+    if not OPENWEATHER_API_KEY:
+        return "Weather API key is missing."
+
+    try:
+        # Step 1: Convert location name to latitude/longitude
+        geo_url = "https://api.openweathermap.org/geo/1.0/direct"
+
+        geo_params = {
+            "q": location,
+            "limit": 1,
+            "appid": OPENWEATHER_API_KEY
+        }
+
+        geo_response = requests.get(
+            geo_url,
+            params=geo_params,
+            timeout=10
+        )
+
+        geo_response.raise_for_status()
+        geo_data = geo_response.json()
+
+        if not geo_data:
+            return f"Could not find the location: {location}"
+
+        latitude = geo_data[0]["lat"]
+        longitude = geo_data[0]["lon"]
+        city_name = geo_data[0].get("name", location)
+        country = geo_data[0].get("country", "")
+
+        # Step 2: Get current weather using latitude/longitude
+        weather_url = "https://api.openweathermap.org/data/2.5/weather"
+
+        weather_params = {
+            "lat": latitude,
+            "lon": longitude,
+            "appid": OPENWEATHER_API_KEY,
+            "units": "metric"
+        }
+
+        weather_response = requests.get(
+            weather_url,
+            params=weather_params,
+            timeout=10
+        )
+
+        weather_response.raise_for_status()
+        weather_data = weather_response.json()
+
+        # Step 3: Extract weather information
+        temperature = weather_data["main"]["temp"]
+        feels_like = weather_data["main"]["feels_like"]
+        humidity = weather_data["main"]["humidity"]
+        description = weather_data["weather"][0]["description"]
+        wind_speed = weather_data["wind"]["speed"]
+
+        return (
+            f"Current weather in {city_name}, {country}:\n"
+            f"Temperature: {temperature}°C\n"
+            f"Feels like: {feels_like}°C\n"
+            f"Conditions: {description.capitalize()}\n"
+            f"Humidity: {humidity}%\n"
+            f"Wind speed: {wind_speed} m/s"
+        )
+
+    except requests.exceptions.HTTPError as e:
+        return f"Weather API error: {e}"
+
+    except requests.exceptions.RequestException as e:
+        return f"Network error while getting weather: {e}"
+
+    except (KeyError, IndexError) as e:
+        return f"Unexpected weather API response: {e}"
+
+    except Exception as e:
+        return f"An unexpected error occurred: {e}"
+
+
+# --------------------------------------------------------------------------
 # 4. Long-term memory (survives across threads and restarts)
 #    Stored in PostgreSQL, one list per client_id (the browser's random ID),
 #    so people never see each other's memories.
@@ -241,61 +339,85 @@ def forget_memory(memory_id: int, config: RunnableConfig) -> str:
 
 
 # --------------------------------------------------------------------------
-# 5. Document Q&A (one PDF per thread, kept in memory with FAISS)
+# 5. Document Q&A (one PDF per thread, stored in PostgreSQL with pgvector)
+#    The PDF's text chunks and their embeddings live in the `document_chunks`
+#    table, so an attached PDF survives restarts and redeploys.
 #    Imports are inside functions so the app starts fast and the embedding
 #    model only loads when someone actually uploads a PDF.
 # --------------------------------------------------------------------------
 
-_STORES: dict = {}       # thread_id -> FAISS index
-_DOC_NAMES: dict = {}    # thread_id -> file name
-_embeddings = None
+EMBEDDING_MODEL = "sentence-transformers/all-MiniLM-L6-v2"   # 384 dimensions
+MAX_CHUNKS = 1500   # per PDF, so one upload cannot fill the free database
+_embedder = None
 
 
-def _get_embeddings():
-    global _embeddings
-    if _embeddings is None:
-        from langchain_huggingface import HuggingFaceEmbeddings
+def _get_embedder():
+    global _embedder
+    if _embedder is None:
+        # fastembed runs the model through ONNX, so PyTorch is not needed and
+        # memory use stays small enough for a free host.
+        from fastembed import TextEmbedding
 
-        _embeddings = HuggingFaceEmbeddings(
-            model_name="sentence-transformers/all-MiniLM-L6-v2"
-        )
-    return _embeddings
+        _embedder = TextEmbedding(model_name=EMBEDDING_MODEL)
+    return _embedder
+
+
+def _embed(texts: list[str]) -> list[str]:
+    """Embeddings in pgvector's text form, e.g. '[0.1,0.2,...]'."""
+    vectors = _get_embedder().embed(texts, batch_size=32)
+    return ["[" + ",".join(f"{x:.6f}" for x in v.tolist()) + "]" for v in vectors]
 
 
 def index_pdf(file_bytes: bytes, file_name: str, thread_id: str) -> int:
-    """Read a PDF, split it into chunks, embed and store it for this thread.
-    Returns the number of chunks. Raises ValueError if no text can be read
-    (for example a scanned PDF with no text layer)."""
-    from langchain_community.vectorstores import FAISS
-    from langchain_core.documents import Document
+    """Read a PDF, split it into chunks, embed and store it for this thread
+    (replacing any PDF already attached). Returns the number of chunks.
+    Raises ValueError if no text can be read (for example a scanned PDF with
+    no text layer) or the PDF is too long."""
     from langchain_text_splitters import RecursiveCharacterTextSplitter
     from pypdf import PdfReader
 
-    reader = PdfReader(io.BytesIO(file_bytes))
-    pages = [
-        Document(page_content=(p.extract_text() or ""), metadata={"page": i + 1})
-        for i, p in enumerate(reader.pages)
-    ]
-    pages = [p for p in pages if p.page_content.strip()]
-    if not pages:
+    splitter = RecursiveCharacterTextSplitter(chunk_size=1000, chunk_overlap=150)
+    chunks: list[tuple[int, str]] = []   # (page number, text)
+    for number, page in enumerate(PdfReader(io.BytesIO(file_bytes)).pages, start=1):
+        text = page.extract_text() or ""
+        if text.strip():
+            chunks += [(number, piece) for piece in splitter.split_text(text)]
+    if not chunks:
         raise ValueError("No readable text found in this PDF.")
+    if len(chunks) > MAX_CHUNKS:
+        raise ValueError("This PDF is too long to search. Try a shorter one.")
 
-    chunks = RecursiveCharacterTextSplitter(
-        chunk_size=1000, chunk_overlap=150
-    ).split_documents(pages)
+    # Embed first, so a failure here leaves the previous PDF untouched
+    vectors = _embed([text for _, text in chunks])
 
-    _STORES[thread_id] = FAISS.from_documents(chunks, _get_embeddings())
-    _DOC_NAMES[thread_id] = file_name
+    with pool.connection() as conn, conn.transaction():
+        conn.execute("DELETE FROM documents WHERE thread_id = %s", (thread_id,))
+        conn.execute(
+            "INSERT INTO documents (thread_id, name, chunks) VALUES (%s, %s, %s)",
+            (thread_id, file_name, len(chunks)),
+        )
+        with conn.cursor() as cur:
+            cur.executemany(
+                "INSERT INTO document_chunks (thread_id, page, content, embedding) "
+                "VALUES (%s, %s, %s, %s::vector)",
+                [(thread_id, page, text, vec) for (page, text), vec in zip(chunks, vectors)],
+            )
     return len(chunks)
 
 
 def has_document(thread_id: str) -> str | None:
-    return _DOC_NAMES.get(thread_id)
+    """File name of the PDF attached to this thread, or None."""
+    with pool.connection() as conn:
+        row = conn.execute(
+            "SELECT name FROM documents WHERE thread_id = %s", (thread_id,)
+        ).fetchone()
+    return row["name"] if row else None
 
 
 def delete_document(thread_id: str) -> None:
-    _STORES.pop(thread_id, None)
-    _DOC_NAMES.pop(thread_id, None)
+    """Detach the PDF (its chunks are deleted with it)."""
+    with pool.connection() as conn:
+        conn.execute("DELETE FROM documents WHERE thread_id = %s", (thread_id,))
 
 
 @tool
@@ -306,10 +428,13 @@ def search_documents(query: str, config: RunnableConfig) -> str:
     passages with page numbers; cite the page numbers in your answer.
     """
     thread_id = (config or {}).get("configurable", {}).get("thread_id")
-    store = _STORES.get(thread_id)
-    if store is None:
+    if not thread_id or not has_document(thread_id):
         return "No document has been uploaded in this conversation."
-    hits = store.similarity_search(query, k=4)
-    return "\n\n".join(
-        f"[page {d.metadata.get('page', '?')}] {d.page_content}" for d in hits
-    )
+    (query_vector,) = _embed([query])
+    with pool.connection() as conn:
+        rows = conn.execute(
+            "SELECT page, content FROM document_chunks WHERE thread_id = %s "
+            "ORDER BY embedding <=> %s::vector LIMIT 4",
+            (thread_id, query_vector),
+        ).fetchall()
+    return "\n\n".join(f"[page {r['page']}] {r['content']}" for r in rows)

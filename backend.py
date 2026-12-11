@@ -7,16 +7,15 @@ from langgraph.checkpoint.postgres import PostgresSaver
 from langgraph.graph.message import add_messages
 from langgraph.prebuilt import ToolNode,tools_condition
 from langchain_tavily import TavilySearch
-from langchain_core.tools import tool
 from langchain_core.runnables import RunnableConfig
 
-import requests
 import os
 
 from db import pool
 from agent_tools import (
     calculator,
     get_current_datetime,
+    get_current_weather,
     get_stock_price,
     save_memory,
     forget_memory,
@@ -33,7 +32,13 @@ if not os.getenv("GROQ_API_KEY"):
     )
 
 # LLM
-llm = ChatGroq(model='openai/gpt-oss-120b')
+# A timeout and a few retries, so a slow or hung provider fails with a clear
+# error instead of leaving the chat stream open forever. Override in .env.
+llm = ChatGroq(
+    model='openai/gpt-oss-120b',
+    timeout=float(os.getenv("LLM_TIMEOUT", "60")),
+    max_retries=int(os.getenv("LLM_MAX_RETRIES", "2")),
+)
 
 
 # Tools
@@ -44,99 +49,6 @@ search_tool = TavilySearch(
     topic='general',
     search_depth='advanced'
 )
-
-# Weather Tool
-@tool
-def get_current_weather(location: str) -> str:
-    """
-    Get the current real-time weather for a given city or location.
-
-    Args:
-        location: City or location name, for example:
-                  "London", "Mumbai", "Delhi", "New York"
-
-    Returns:
-        A formatted current weather report
-    """
-
-    OPENWEATHER_API_KEY = os.getenv("OPENWEATHER_API_KEY")
-
-    if not OPENWEATHER_API_KEY:
-        return "Weather API key is missing."
-
-    try:
-        # Step 1: Convert location name to latitude/longitude
-        geo_url = "https://api.openweathermap.org/geo/1.0/direct"
-
-        geo_params = {
-            "q": location,
-            "limit": 1,
-            "appid": OPENWEATHER_API_KEY
-        }
-
-        geo_response = requests.get(
-            geo_url,
-            params=geo_params,
-            timeout=10
-        )
-
-        geo_response.raise_for_status()
-        geo_data = geo_response.json()
-
-        if not geo_data:
-            return f"Could not find the location: {location}"
-
-        latitude = geo_data[0]["lat"]
-        longitude = geo_data[0]["lon"]
-        city_name = geo_data[0].get("name", location)
-        country = geo_data[0].get("country", "")
-
-        # Step 2: Get current weather using latitude/longitude
-        weather_url = "https://api.openweathermap.org/data/2.5/weather"
-
-        weather_params = {
-            "lat": latitude,
-            "lon": longitude,
-            "appid": OPENWEATHER_API_KEY,
-            "units": "metric"
-        }
-
-        weather_response = requests.get(
-            weather_url,
-            params=weather_params,
-            timeout=10
-        )
-
-        weather_response.raise_for_status()
-        weather_data = weather_response.json()
-
-        # Step 3: Extract weather information
-        temperature = weather_data["main"]["temp"]
-        feels_like = weather_data["main"]["feels_like"]
-        humidity = weather_data["main"]["humidity"]
-        description = weather_data["weather"][0]["description"]
-        wind_speed = weather_data["wind"]["speed"]
-
-        return (
-            f"Current weather in {city_name}, {country}:\n"
-            f"Temperature: {temperature}°C\n"
-            f"Feels like: {feels_like}°C\n"
-            f"Conditions: {description.capitalize()}\n"
-            f"Humidity: {humidity}%\n"
-            f"Wind speed: {wind_speed} m/s"
-        )
-
-    except requests.exceptions.HTTPError as e:
-        return f"Weather API error: {e}"
-
-    except requests.exceptions.RequestException as e:
-        return f"Network error while getting weather: {e}"
-
-    except (KeyError, IndexError) as e:
-        return f"Unexpected weather API response: {e}"
-
-    except Exception as e:
-        return f"An unexpected error occurred: {e}"
 
 # Binding Tools
 tools = [

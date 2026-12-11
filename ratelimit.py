@@ -54,6 +54,25 @@ class RateLimiter:
             hits.append(now)
 
 
+class DailyTokens:
+    """Running total of model tokens used per UTC day (for logs only, it never
+    blocks anyone). Lets you see how close you are to the provider's quota."""
+
+    def __init__(self):
+        self._day = ""
+        self._total = 0
+        self._lock = threading.Lock()
+
+    def add(self, tokens: int) -> int:
+        """Record tokens and return today's total so far."""
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        with self._lock:
+            if today != self._day:
+                self._day, self._total = today, 0
+            self._total += tokens
+            return self._total
+
+
 class DailyCap:
     """Total hits per UTC day across all users."""
 
