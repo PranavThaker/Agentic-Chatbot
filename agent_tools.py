@@ -434,7 +434,7 @@ def search_documents(query: str, config: RunnableConfig) -> str:
     with pool.connection() as conn:
         rows = conn.execute(
             "SELECT page, content FROM document_chunks WHERE thread_id = %s "
-            "ORDER BY embedding <=> %s::vector LIMIT 4",
+            "ORDER BY embedding <=> %s::vector LIMIT 3",
             (thread_id, query_vector),
         ).fetchall()
     return "\n\n".join(f"[page {r['page']}] {r['content']}" for r in rows)

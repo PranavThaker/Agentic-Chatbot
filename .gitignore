@@ -176,3 +176,11 @@ pyrightconfig.json
 node_modules/
 frontend/dist/
 *.tsbuildinfo
+
+### Secrets and local files ###
+.env.*
+!.env.example
+*.pem
+*.key
+.claude/
+.DS_Store

@@ -37,7 +37,7 @@ The graph has two nodes. `chat_node` calls the model, and `tools` runs whatever 
 | `save_memory` / `forget_memory` | Long-term facts about you | nothing |
 | `search_documents` | Semantic search over the attached PDF | nothing |
 
-Only `GROQ_API_KEY` and `DATABASE_URL` are needed to start the app. The other keys are only used by their own tools.
+`GROQ_API_KEY`, `DATABASE_URL` and `TAVILY_API_KEY` are needed to start the app (web search is set up at startup). The weather and stock keys are optional: without them those two tools reply that the key is missing, and everything else keeps working.
 
 ## Requirements
 
@@ -68,11 +68,14 @@ cd ..
 |---|---|---|
 | `GROQ_API_KEY` | required | Model access |
 | `DATABASE_URL` | required | PostgreSQL connection string |
-| `TAVILY_API_KEY`, `OPENWEATHER_API_KEY`, `ALPHA_VANTAGE_API_KEY` | none | Keys for the matching tools |
+| `TAVILY_API_KEY` | required | Web search |
+| `OPENWEATHER_API_KEY`, `ALPHA_VANTAGE_API_KEY` | none | Weather and stock tools (optional) |
 | `CHAT_RATE_LIMIT` / `CHAT_RATE_WINDOW` | 30 / 600 | Chat messages allowed per IP per window (seconds) |
 | `UPLOAD_RATE_LIMIT` | 10 | PDF uploads per IP per hour |
 | `DAILY_CHAT_CAP` | 2000 | Chat messages per day across all users |
 | `RETENTION_DAYS` | 90 | Delete conversations and memories unused this long |
+| `LLM_MODEL` | `openai/gpt-oss-120b` | Groq model to use (it must support tool calling) |
+| `CONTEXT_TOKENS` | 2500 | Estimated tokens of chat history sent to the model. Lower it if you hit token-per-minute limits |
 | `LLM_TIMEOUT` | 60 | Seconds to wait for the model |
 | `LLM_MAX_RETRIES` | 2 | Retries on timeouts and transient errors |
 | `DB_POOL_SIZE` | 10 | Database connections |
@@ -119,7 +122,7 @@ Open http://localhost:8000. Secrets are passed at run time and are not part of t
 
 Any host that runs a Docker container works. On a host such as Render, create a web service from this repository using the Dockerfile, then:
 
-1. Add the environment variables from the table above as secrets. `DATABASE_URL` and `GROQ_API_KEY` are required.
+1. Add the environment variables from the table above as secrets. `DATABASE_URL`, `GROQ_API_KEY` and `TAVILY_API_KEY` are required.
 2. Set `TRUST_PROXY=1`, so rate limits see each visitor's real IP.
 3. Set the health check path to `/api/health`. It returns 200 when the database answers and 503 when it does not.
 
@@ -159,10 +162,10 @@ Interactive docs are at http://127.0.0.1:8000/docs while the server runs.
 ## Limits and known limitations
 
 - A PDF must have a text layer (scanned images are not read), be at most 10 MB, and produce at most 1,500 chunks. A conversation holds one PDF.
-- Only the latest 40 messages of a conversation are sent to the model.
+- Only the most recent part of a conversation (about 2,500 tokens) is sent to the model, and tool results (search pages, PDF passages) are shortened, to stay within Groq's free token-per-minute limit. Even so, each answer can take two or three model calls, so a few messages in quick succession can still hit the limit on the free plan.
 - The client ID is an identifier, not a password. Anyone who obtains it sees that browser's data, and clearing site data or switching browser starts a fresh, empty account. The old data is removed by the retention cleanup.
 - Rate limits live in server memory, so they reset on restart and apply per worker. Run a single worker.
-- The free Neon plan has 1 GB of storage and sleeps when idle, so the first request after a pause is a little slower.
+- Free database plans have limited storage and, on Neon, sleep when idle, so the first request after a pause is a little slower.
 - Conversation titles are the first 40 characters of the first message.
 
 ## License
