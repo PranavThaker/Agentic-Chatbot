@@ -1,9 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import * as api from "./api";
-import type { ChatMessage, Thread, ToolUse } from "./types";
+import type { ChatMessage, Doc, Thread, ToolUse, Upload } from "./types";
 import Sidebar from "./components/Sidebar";
 import ChatView from "./components/ChatView";
 import MemoryPanel from "./components/MemoryPanel";
+import ConfirmDialog from "./components/ConfirmDialog";
+
+const MAX_PDF_BYTES = 10 * 1024 * 1024; // the server enforces the same limit
+const COLLAPSE_KEY = "agentic-chatbot-sidebar-collapsed";
 
 /** Thread ids are made in the browser; the server creates the thread on first message. */
 function newId(): string {
@@ -18,25 +22,74 @@ function markDone(tools: ToolUse[], name: string): ToolUse[] {
   return i === -1 ? tools : tools.map((t, j) => (j === i ? { ...t, done: true } : t));
 }
 
+function without<T>(record: Record<string, T>, key: string): Record<string, T> {
+  const { [key]: _, ...rest } = record;
+  return rest;
+}
+
+function readCollapsed(): boolean {
+  try {
+    return localStorage.getItem(COLLAPSE_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
 export default function App() {
-  const [threads, setThreads] = useState<Thread[]>([]);
+  const [threads, setThreads] = useState<Thread[] | null>(null);
   const [activeId, setActiveId] = useState<string>(newId);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
-  const [docName, setDocName] = useState<string | null>(null);
+  const [doc, setDoc] = useState<Doc | null>(null);
+  const [load, setLoad] = useState<"ready" | "loading" | "failed">("ready");
   const [sending, setSending] = useState(false);
-  const [uploading, setUploading] = useState(false);
+  // uploads and drafts belong to a conversation, not to whatever is on screen
+  const [uploads, setUploads] = useState<Record<string, Upload>>({});
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [notice, setNotice] = useState<string | null>(null);
+  const [toast, setToast] = useState<{ id: number; text: string } | null>(null);
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [collapsed, setCollapsed] = useState(readCollapsed);
   const [memoryOpen, setMemoryOpen] = useState(false);
+  const [deleting, setDeleting] = useState<Thread | null>(null);
 
   const abortRef = useRef<AbortController | null>(null);
+  const uploadAborts = useRef(new Map<string, () => void>());
+  const docSizes = useRef(new Map<string, number>());
   const loadSeq = useRef(0); // ignore replies for a thread we already left
+  const activeRef = useRef(activeId);
+  activeRef.current = activeId;
+
+  const showToast = useCallback((text: string) => setToast({ id: Date.now(), text }), []);
+
+  useEffect(() => {
+    if (!toast) return;
+    const timer = setTimeout(() => setToast(null), 2600);
+    return () => clearTimeout(timer);
+  }, [toast]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(COLLAPSE_KEY, collapsed ? "1" : "0");
+    } catch {
+      /* storage blocked: the choice lasts for this tab */
+    }
+  }, [collapsed]);
+
+  useEffect(() => {
+    if (!sidebarOpen) return;
+    const onKey = (e: KeyboardEvent) => e.key === "Escape" && setSidebarOpen(false);
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [sidebarOpen]);
 
   const refreshThreads = useCallback(() => {
     api
       .listThreads()
       .then(setThreads)
-      .catch(() => setNotice("Could not reach the server. Is the API running?"));
+      .catch(() => {
+        setThreads((t) => t ?? []);
+        setNotice("Could not reach the server. Is the API running?");
+      });
   }, []);
 
   useEffect(() => {
@@ -54,51 +107,72 @@ export default function App() {
     loadSeq.current++;
     setActiveId(newId());
     setMessages([]);
-    setDocName(null);
+    setDoc(null);
+    setLoad("ready");
     setNotice(null);
     setSidebarOpen(false);
+    setMemoryOpen(false);
   }, [stopStream]);
+
+  const loadThread = useCallback((id: string) => {
+    const seq = ++loadSeq.current;
+    setActiveId(id);
+    setMessages([]);
+    setDoc(null);
+    setLoad("loading");
+    setNotice(null);
+    api
+      .getMessages(id)
+      .then((r) => {
+        if (seq !== loadSeq.current) return;
+        setMessages(r.messages);
+        setDoc(r.document ? { name: r.document, size: docSizes.current.get(id) } : null);
+        setLoad("ready");
+      })
+      .catch((e: Error) => {
+        if (seq !== loadSeq.current) return;
+        setLoad("failed");
+        setNotice(e.message);
+      });
+  }, []);
 
   const openThread = useCallback(
     (id: string) => {
-      stopStream();
-      const seq = ++loadSeq.current;
-      setActiveId(id);
-      setMessages([]);
-      setDocName(null);
-      setNotice(null);
+      setMemoryOpen(false);
       setSidebarOpen(false);
-      api
-        .getMessages(id)
-        .then((r) => {
-          if (seq !== loadSeq.current) return;
-          setMessages(r.messages);
-          setDocName(r.document);
-        })
-        .catch((e: Error) => {
-          if (seq === loadSeq.current) setNotice(e.message);
-        });
+      // already showing it (e.g. coming back from memory): keep the live messages
+      if (id === activeId && load !== "failed") return;
+      stopStream();
+      loadThread(id);
     },
-    [stopStream],
+    [activeId, load, stopStream, loadThread],
   );
 
   const removeThread = useCallback(
     async (id: string) => {
-      if (!window.confirm("Delete this conversation?")) return;
+      setDeleting(null);
       try {
         await api.deleteThread(id);
-        if (id === activeId) startNewChat();
+        uploadAborts.current.get(id)?.();
+        setUploads((u) => without(u, id));
+        setDrafts((d) => without(d, id));
+        if (id === activeRef.current) startNewChat();
         refreshThreads();
+        showToast("Conversation deleted");
       } catch (e) {
         setNotice((e as Error).message);
       }
     },
-    [activeId, startNewChat, refreshThreads],
+    [startNewChat, refreshThreads, showToast],
   );
+
+  const upload = uploads[activeId];
+  const uploading = upload !== undefined && upload.phase !== "failed";
+  const blocked = uploading || load !== "ready";
 
   const send = useCallback(
     async (text: string) => {
-      if (sending) return;
+      if (sending || blocked) return;
       const threadId = activeId;
       const stamp = Date.now();
       const botId = `a-${stamp}`;
@@ -107,6 +181,7 @@ export default function App() {
         { id: `u-${stamp}`, role: "user", content: text },
         { id: botId, role: "assistant", content: "", tools: [], streaming: true },
       ]);
+      setDrafts((d) => without(d, threadId));
       setSending(true);
       setNotice(null);
 
@@ -162,66 +237,153 @@ export default function App() {
         refreshThreads();
       }
     },
-    [activeId, sending, refreshThreads],
+    [activeId, sending, blocked, refreshThreads],
   );
 
   const attach = useCallback(
     async (file: File) => {
-      setUploading(true);
-      setNotice(null);
+      const threadId = activeRef.current;
+      if (uploadAborts.current.has(threadId)) return; // one at a time per chat
+      const put = (u: Upload) => setUploads((all) => ({ ...all, [threadId]: u }));
+
+      const problem = !file.name.toLowerCase().endsWith(".pdf")
+        ? "Only PDF files are supported."
+        : file.size > MAX_PDF_BYTES
+          ? "PDF is too large (limit 10 MB)."
+          : null;
+      if (problem) {
+        put({ file, phase: "failed", progress: 0, error: problem });
+        return;
+      }
+
+      put({ file, phase: "uploading", progress: 0 });
+      const request = api.uploadDocument(threadId, file, (progress) => {
+        if (!uploadAborts.current.has(threadId)) return; // cancelled or finished
+        put({ file, phase: progress < 1 ? "uploading" : "processing", progress });
+      });
+      uploadAborts.current.set(threadId, request.abort);
+
       try {
-        const r = await api.uploadDocument(activeId, file);
-        setDocName(r.name);
+        const r = await request.done;
+        uploadAborts.current.delete(threadId);
+        docSizes.current.set(threadId, file.size);
+        setUploads((all) => without(all, threadId));
+        if (activeRef.current === threadId) setDoc({ name: r.name, size: file.size });
+        showToast(`${r.name} is ready`);
       } catch (e) {
-        setNotice((e as Error).message);
-      } finally {
-        setUploading(false);
+        uploadAborts.current.delete(threadId);
+        if ((e as Error).name === "AbortError") {
+          setUploads((all) => without(all, threadId));
+        } else {
+          put({
+            file,
+            phase: "failed",
+            progress: 0,
+            error: (e as Error).message,
+            canRetry: true,
+          });
+        }
       }
     },
-    [activeId],
+    [showToast],
   );
 
+  const cancelUpload = useCallback(() => {
+    uploadAborts.current.get(activeRef.current)?.();
+  }, []);
+
+  const dismissUpload = useCallback(() => {
+    setUploads((all) => without(all, activeRef.current));
+  }, []);
+
   const detach = useCallback(async () => {
+    const threadId = activeRef.current;
+    setDoc((d) => d && { ...d, removing: true });
     try {
-      await api.removeDocument(activeId);
-      setDocName(null);
+      await api.removeDocument(threadId);
+      docSizes.current.delete(threadId);
+      if (activeRef.current === threadId) setDoc(null);
+      showToast("PDF removed");
     } catch (e) {
+      setDoc((d) => d && { ...d, removing: false });
       setNotice((e as Error).message);
     }
-  }, [activeId]);
+  }, [showToast]);
 
-  const title = threads.find((t) => t.id === activeId)?.title ?? "New chat";
+  const setDraft = useCallback((text: string) => {
+    setDrafts((d) => ({ ...d, [activeRef.current]: text }));
+  }, []);
+
+  const title = threads?.find((t) => t.id === activeId)?.title ?? null;
+  const closeMemory = useCallback(() => setMemoryOpen(false), []);
+  const openSidebar = useCallback(() => setSidebarOpen(true), []);
+  const expandSidebar = useCallback(() => setCollapsed(false), []);
 
   return (
-    <div className="app">
+    <div className={`app${collapsed ? " collapsed" : ""}`}>
       <Sidebar
         threads={threads}
         activeId={activeId}
+        memoryOpen={memoryOpen}
         open={sidebarOpen}
         onSelect={openThread}
         onNew={startNewChat}
-        onDelete={removeThread}
+        onDelete={setDeleting}
         onOpenMemory={() => {
           setMemoryOpen(true);
           setSidebarOpen(false);
         }}
+        onCollapse={() => setCollapsed(true)}
         onClose={() => setSidebarOpen(false)}
       />
       <ChatView
+        hidden={memoryOpen}
+        threadId={activeId}
         title={title}
+        load={load}
+        onReload={() => loadThread(activeId)}
         messages={messages}
-        docName={docName}
+        doc={doc}
+        upload={upload}
+        draft={drafts[activeId] ?? ""}
+        onDraft={setDraft}
         sending={sending}
-        uploading={uploading}
+        blocked={blocked}
         notice={notice}
         onDismissNotice={() => setNotice(null)}
         onSend={send}
         onStop={stopStream}
         onAttach={attach}
         onDetach={detach}
-        onMenu={() => setSidebarOpen(true)}
+        onCancelUpload={cancelUpload}
+        onDismissUpload={dismissUpload}
+        onMenu={openSidebar}
+        onExpand={expandSidebar}
       />
-      {memoryOpen && <MemoryPanel onClose={() => setMemoryOpen(false)} />}
+      {memoryOpen && (
+        <MemoryPanel
+          onClose={closeMemory}
+          onMenu={openSidebar}
+          onExpand={expandSidebar}
+          onToast={showToast}
+        />
+      )}
+      {deleting && (
+        <ConfirmDialog
+          title="Delete conversation?"
+          body={`"${deleting.title}" and its attached PDF will be permanently deleted.`}
+          confirmLabel="Delete"
+          onConfirm={() => removeThread(deleting.id)}
+          onCancel={() => setDeleting(null)}
+        />
+      )}
+      <div className="toast-region" role="status" aria-live="polite">
+        {toast && (
+          <div key={toast.id} className="toast">
+            {toast.text}
+          </div>
+        )}
+      </div>
     </div>
   );
 }

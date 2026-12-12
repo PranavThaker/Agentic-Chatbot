@@ -30,3 +30,20 @@ export type ChatEvent =
   | { type: "tool_end"; name: string }
   | { type: "error"; message: string }
   | { type: "done" };
+
+/** The PDF attached to a conversation (indexed and ready to search). */
+export interface Doc {
+  name: string;
+  /** Known only for files uploaded in this browser session. */
+  size?: number;
+  removing?: boolean;
+}
+
+/** A PDF on its way to being attached, or one that failed. */
+export interface Upload {
+  file: File;
+  phase: "uploading" | "processing" | "failed";
+  progress: number;
+  error?: string;
+  canRetry?: boolean;
+}

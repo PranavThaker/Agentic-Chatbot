@@ -1,28 +1,56 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef } from "react";
 import type { ChangeEvent, KeyboardEvent } from "react";
+import type { Doc, Upload } from "../types";
+import { ArrowIcon, CheckIcon, ClipIcon, CloseIcon, FileIcon } from "./icons";
 
-interface Props {
+export interface ComposerProps {
+  draft: string;
+  onDraft: (text: string) => void;
   sending: boolean;
-  uploading: boolean;
-  docName: string | null;
+  /** true while a PDF is being processed or the conversation is loading */
+  blocked: boolean;
+  doc: Doc | null;
+  upload: Upload | undefined;
   onSend: (text: string) => void;
   onStop: () => void;
   onAttach: (file: File) => void;
   onDetach: () => void;
+  onCancelUpload: () => void;
+  onDismissUpload: () => void;
 }
 
+function formatSize(bytes: number): string {
+  return bytes >= 1024 * 1024
+    ? `${(bytes / 1024 / 1024).toFixed(1)} MB`
+    : `${Math.max(1, Math.round(bytes / 1024))} KB`;
+}
+
+/** "hero" is the large box on a new chat, "dock" sits under a conversation. */
 export default function Composer({
+  variant,
+  draft,
+  onDraft,
   sending,
-  uploading,
-  docName,
+  blocked,
+  doc,
+  upload,
   onSend,
   onStop,
   onAttach,
   onDetach,
-}: Props) {
-  const [text, setText] = useState("");
+  onCancelUpload,
+  onDismissUpload,
+}: ComposerProps & { variant: "hero" | "dock" }) {
   const area = useRef<HTMLTextAreaElement>(null);
   const fileInput = useRef<HTMLInputElement>(null);
+  const hero = variant === "hero";
+  const busy = upload !== undefined && upload.phase !== "failed";
+
+  // sending the first message swaps the hero box for the dock: keep the cursor in it
+  useEffect(() => {
+    if (sending) area.current?.focus();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   // grow with content, up to a limit
   useEffect(() => {
@@ -30,13 +58,11 @@ export default function Composer({
     if (!el) return;
     el.style.height = "auto";
     el.style.height = Math.min(el.scrollHeight, 200) + "px";
-  }, [text]);
+  }, [draft]);
 
+  const canSend = draft.trim() !== "" && !sending && !blocked;
   const submit = () => {
-    const value = text.trim();
-    if (!value || sending) return;
-    onSend(value);
-    setText("");
+    if (canSend) onSend(draft.trim());
   };
 
   const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
@@ -52,62 +78,131 @@ export default function Composer({
     e.target.value = ""; // allow picking the same file again
   };
 
+  const attachProps = {
+    onClick: () => fileInput.current?.click(),
+    disabled: busy || sending,
+    title: doc ? "Replace the attached PDF" : "Attach a PDF to ask questions about it",
+  };
+
+  const input = (
+    <textarea
+      ref={area}
+      value={draft}
+      rows={hero ? 3 : 1}
+      placeholder={doc ? "Ask about your PDF…" : "Message the assistant…"}
+      aria-label="Message"
+      onChange={(e) => onDraft(e.target.value)}
+      onKeyDown={onKeyDown}
+    />
+  );
+
+  const action = sending ? (
+    <button className="btn btn-primary" onClick={onStop} aria-label="Stop generating">
+      <span className="stop-square" aria-hidden="true" />
+      Stop
+    </button>
+  ) : (
+    <button className="btn btn-primary" onClick={submit} disabled={!canSend}>
+      Send
+      {hero && <ArrowIcon />}
+    </button>
+  );
+
+  const percent = Math.round((upload?.progress ?? 0) * 100);
+
   return (
-    <div className="composer-wrap">
-      {(docName || uploading) && (
-        <div className="doc-chip">
-          <span className="doc-icon" aria-hidden="true">PDF</span>
-          <span className="doc-name">{uploading ? "Reading PDF…" : docName}</span>
-          {!uploading && (
-            <button className="icon-btn" onClick={onDetach} aria-label="Remove PDF">
-              ×
-            </button>
+    <div className={`composer${hero ? " hero-composer" : ""}`}>
+      <input
+        ref={fileInput}
+        type="file"
+        accept="application/pdf,.pdf"
+        hidden
+        onChange={onFile}
+      />
+
+      {doc && (
+        <div className={`file${doc.removing ? " removing" : ""}`}>
+          <FileIcon />
+          <span className="file-name">{doc.name}</span>
+          {doc.size !== undefined && <span className="file-meta">{formatSize(doc.size)}</span>}
+          <span className="file-state ready">
+            <CheckIcon size={13} />
+            {doc.removing ? "Removing…" : "Ready"}
+          </span>
+          <button
+            className="icon-btn"
+            onClick={onDetach}
+            disabled={doc.removing}
+            aria-label="Remove PDF"
+            title="Remove PDF"
+          >
+            <CloseIcon size={14} />
+          </button>
+        </div>
+      )}
+
+      {upload && (
+        <div className={`file ${upload.phase}`} role={upload.phase === "failed" ? "alert" : "status"}>
+          <FileIcon />
+          <span className="file-name">{upload.file.name}</span>
+          <span className="file-meta">{formatSize(upload.file.size)}</span>
+          {upload.phase === "failed" ? (
+            <>
+              <span className="file-state failed-text">{upload.error}</span>
+              {upload.canRetry && (
+                <button className="btn btn-quiet" onClick={() => onAttach(upload.file)}>
+                  Retry
+                </button>
+              )}
+              <button className="icon-btn" onClick={onDismissUpload} aria-label="Dismiss">
+                <CloseIcon size={14} />
+              </button>
+            </>
+          ) : (
+            <>
+              <span className="file-state">
+                {upload.phase === "uploading" ? `Uploading ${percent}%` : "Reading and indexing…"}
+              </span>
+              {upload.phase === "uploading" ? (
+                <button className="icon-btn" onClick={onCancelUpload} aria-label="Cancel upload">
+                  <CloseIcon size={14} />
+                </button>
+              ) : (
+                <span className="icon-space" />
+              )}
+              <span
+                className="progress"
+                style={{ width: upload.phase === "uploading" ? `${percent}%` : undefined }}
+                aria-hidden="true"
+              />
+            </>
           )}
         </div>
       )}
-      <div className="composer">
-        <input
-          ref={fileInput}
-          type="file"
-          accept="application/pdf,.pdf"
-          hidden
-          onChange={onFile}
-        />
-        <button
-          className="icon-btn attach"
-          onClick={() => fileInput.current?.click()}
-          disabled={uploading || sending}
-          aria-label="Attach a PDF"
-          title="Attach a PDF to ask questions about it"
-        >
-          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor"
-               strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-            <path d="m21.4 11.1-8.5 8.5a5.5 5.5 0 0 1-7.8-7.8l8.5-8.5a3.7 3.7 0 0 1 5.2 5.2l-8.5 8.5a1.8 1.8 0 0 1-2.6-2.6l7.8-7.8" />
-          </svg>
-        </button>
-        <textarea
-          ref={area}
-          value={text}
-          rows={1}
-          placeholder="Message the assistant…"
-          aria-label="Message"
-          onChange={(e) => setText(e.target.value)}
-          onKeyDown={onKeyDown}
-        />
-        {sending ? (
-          <button className="send stop" onClick={onStop} aria-label="Stop generating">
-            <span className="stop-square" />
+
+      {hero ? (
+        <>
+          {input}
+          <div className="composer-tools">
+            <div className="composer-meta">
+              <button className="btn btn-quiet" {...attachProps}>
+                <ClipIcon />
+                Attach PDF
+              </button>
+              <span className="limit">PDF only · up to 10 MB</span>
+            </div>
+            {action}
+          </div>
+        </>
+      ) : (
+        <div className="composer-row">
+          <button className="icon-btn" aria-label="Attach a PDF" {...attachProps}>
+            <ClipIcon size={18} />
           </button>
-        ) : (
-          <button className="send" onClick={submit} disabled={!text.trim()} aria-label="Send">
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor"
-                 strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-              <path d="M12 19V5M5 12l7-7 7 7" />
-            </svg>
-          </button>
-        )}
-      </div>
-      <p className="hint">Enter to send, Shift+Enter for a new line</p>
+          {input}
+          {action}
+        </div>
+      )}
     </div>
   );
 }

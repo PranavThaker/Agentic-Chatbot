@@ -33,14 +33,43 @@ export const getMessages = (threadId: string) =>
 export const deleteThread = (threadId: string) =>
   request<void>(`/threads/${threadId}`, { method: "DELETE" });
 
-export const uploadDocument = (threadId: string, file: File) => {
-  const form = new FormData();
-  form.append("file", file);
-  return request<{ name: string; chunks: number }>(
-    `/threads/${threadId}/document`,
-    { method: "POST", body: form },
-  );
-};
+/**
+ * Same request as a plain fetch, but XMLHttpRequest can report how much of the
+ * file has been sent. progress reaching 1 means the server now has the file and
+ * is indexing it; the promise resolves only when indexing has finished.
+ */
+export function uploadDocument(
+  threadId: string,
+  file: File,
+  onProgress: (fraction: number) => void,
+): { done: Promise<{ name: string; chunks: number }>; abort: () => void } {
+  const xhr = new XMLHttpRequest();
+  const done = new Promise<{ name: string; chunks: number }>((resolve, reject) => {
+    xhr.open("POST", `${BASE}/threads/${threadId}/document`);
+    xhr.setRequestHeader("X-Client-Id", getClientId());
+    xhr.upload.onprogress = (e) => e.lengthComputable && onProgress(e.loaded / e.total);
+    xhr.upload.onload = () => onProgress(1);
+    xhr.onload = () => {
+      let body: any = null;
+      try {
+        body = JSON.parse(xhr.responseText);
+      } catch {
+        /* not JSON */
+      }
+      if (xhr.status >= 200 && xhr.status < 300 && body) resolve(body);
+      else {
+        const detail = typeof body?.detail === "string" ? body.detail : "";
+        reject(new Error(detail || `Upload failed (${xhr.status})`));
+      }
+    };
+    xhr.onerror = () => reject(new Error("Network error while uploading."));
+    xhr.onabort = () => reject(new DOMException("Upload cancelled", "AbortError"));
+    const form = new FormData();
+    form.append("file", file);
+    xhr.send(form);
+  });
+  return { done, abort: () => xhr.abort() };
+}
 
 export const removeDocument = (threadId: string) =>
   request<void>(`/threads/${threadId}/document`, { method: "DELETE" });
