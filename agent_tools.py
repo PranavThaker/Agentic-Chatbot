@@ -20,6 +20,7 @@ import io
 import math
 import operator
 import os
+import re
 from datetime import datetime
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -123,10 +124,13 @@ def get_current_datetime(timezone: str = "Asia/Kolkata") -> str:
 def get_stock_price(symbol: str) -> str:
     """
     Fetch the latest stock quote for a ticker symbol, e.g. "AAPL" or "RELIANCE.BSE".
+    Indian stocks use the ".BSE" suffix.
     """
     key = os.getenv("ALPHA_VANTAGE_API_KEY")
     if not key:
         return "Stock API key is missing."
+    # Alpha Vantage has no NSE quotes, so look up the BSE listing instead
+    symbol = re.sub(r"\.(NSE?|BO)$", ".BSE", symbol.strip().upper())
     try:
         r = requests.get(
             "https://www.alphavantage.co/query",
